@@ -14,7 +14,6 @@ COMMON = [
     "--dem-resolution 4",
     "--orthophoto-resolution 1",
     "--skip-3dmodel",
-    "--texturing-skip-global-seam-leveling",
     "--build-overviews",
     "--cog",
 ]

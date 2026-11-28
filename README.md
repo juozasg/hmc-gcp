@@ -95,7 +95,7 @@ command, to reuse a lens calibration from an earlier run.
 
 Three commands are printed (and saved in `odm_command.txt`). All share `--camera-lens brown
 --matcher-neighbors 16 --dsm --dem-resolution 4 --orthophoto-resolution 1 --skip-3dmodel
---texturing-skip-global-seam-leveling --build-overviews --cog --max-concurrency N`, with N =
+--build-overviews --cog --max-concurrency N`, with N =
 logical processors minus 2 (`--odm-threads` overrides it):
 
 | Variant | Extra options |
