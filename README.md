@@ -14,8 +14,12 @@ Needs [uv](https://docs.astral.sh/uv/). In this folder:
 
 ```
 uv sync
-uv run hmc-gcp --help
+uv run hmc-gcp help
 ```
+
+`hmc-gcp help` lists the tools in the order they are used; `hmc-gcp help <tool>` (for
+example `hmc-gcp help coreg`) explains what a tool is for, how it works and all its
+parameters.
 
 ## Quick start
 
@@ -126,7 +130,8 @@ of the two photos that meet there, 50/50 on the seam and fading to one photo at 
 other pixels are still one photo's own values. The default 0 keeps hard seams.
 The DSM must exist, so run ODM with `--dsm`.
 
-Outputs, in the same CRS as the ODM products (UTM 34N):
+Outputs, in the same CRS as the ODM products (UTM 34N), or on the master grid once the
+survey has been co-registered (see *Several surveys on one grid*):
 
 | File | Contents |
 | --- | --- |
@@ -239,6 +244,76 @@ the result is best on sunny days with clearly bluish shadows (a warning is print
 three colours are hardly separable). On an overcast day with no shadows, pick a shadow
 point in whatever shade there is, or expect the shadow fraction to stay near 0. Pick the
 points separately on each day, or use colour-matched images with the same points.
+
+## Several surveys on one grid: grid and coreg
+
+To compare surveys pixel by pixel they must share one raster grid, and each survey must be
+moved onto it, because two ODM runs of the same beach agree near their GCPs and drift apart
+elsewhere by centimetres to decimetres.
+
+    uv run hmc-gcp grid  <first survey>
+    uv run hmc-gcp coreg <first survey>
+    uv run hmc-gcp coreg <second survey> --to <first survey>
+    uv run hmc-gcp orthorect <each survey> --feather 0.15
+    uv run hmc-gcp orthogain <each survey>
+
+`grid` defines the **master grid** of a location once: CRS (default LKS94, EPSG:3346),
+pixel size (`--res`, default 0.01), origin and extent (one survey's DSM extent plus `--pad`
+metres, default 20). It is a small text file, by default `<project>/grids/<location>.json`,
+the location being the survey name without its date (`grids/L1-pervalka.json`). It holds no
+image. Make it from the survey that covers the largest area and do not change it later.
+
+`coreg` works out one **shift field** per survey: for every place on the master grid, how
+far east and north the same ground lies in that survey's own ODM geometry. `orthorect` then
+reads the photos through the field, so the correction is made while the mosaic is built and
+no finished image is warped. Where the control comes from (`--method`):
+
+| Method | Control | Use for |
+| --- | --- | --- |
+| `gcp` | Each tagged GCP is traced from its photos through ODM's cameras onto the DSM; the gap to its surveyed coordinate is the shift there | Any survey on its own, however much the beach changed. Default without `--to` |
+| `texture` | Tiles (`--tile`, 5 m) are matched to a survey that is already on the grid (`--to`), on band-pass filtered images (texture about 5–50 cm across) | Surveys close in time. Default with `--to` |
+| `both` | GCPs and tiles together | |
+| `none` | No shift | A survey that is taken as it is |
+
+A tile counts only if its best match is clear (`--min-score`, 0.3), clearly better than the
+second best place (`--ratio`, 1.3), within `--search` metres (1.5) and consistent with the
+other tiles. Ground that changed between the surveys fails these tests and drops out, so
+the static zones are found automatically. `--mask zones.gpkg` (polygons, any CRS;
+`--mask-layer`) limits the tiles to zones you draw.
+
+The control points are fitted with a model (`--model`): `shift`, `similarity` (shift,
+rotation, scale), `affine`, or `smooth` (affine plus a smooth local correction that fades
+to nothing away from the control points). The default picks by the number of points.
+Points that disagree with the rest are left out and reported.
+
+Outputs, in `<odm>/orthorect`:
+
+| File | Contents |
+| --- | --- |
+| `shift.tif` | Shift east, shift north and distance to the nearest control point, in metres, 2 m cells, in the master grid's CRS. Open in QGIS to see the correction |
+| `shift.json` | Master grid, method, model, shift sizes, what is left at the control points, and for texture a check (matching again after the shift) |
+| `shift_points.csv` | Every control point: position, measured shift, used or not, distance from the model, match scores |
+| `coreg/mosaic.tif` | Quick mosaic on the master grid (`--match-res`, 2 cm) with the shift applied; the reference for later `--to` |
+
+After `coreg`, `orthorect` uses the master grid and the shift field automatically
+(`--own-grid` turns that off), and all co-registered surveys of a location come out with
+the same size and georeferencing. A survey matched to an already corrected one lands on the
+same grid, so chains work, but errors add up along a chain: prefer matching to the first
+survey, or use `gcp`.
+
+**ODM's products are 0.04% too large.** ODM leaves the UTM scale factor (0.9996) out of its
+georeferenced cameras, so its orthophoto, DSM and point cloud have horizontal distances
+about 4 cm per 100 m too long, measured from the middle of the survey. `orthorect` on its
+own grid follows ODM (it lines up with ODM's orthophoto); on the master grid the stretch is
+taken out, so the mosaic fits the surveyed coordinates instead.
+
+Tested on synthetic data (a second survey displaced by 38 cm and 0.06°, with different
+photo brightness): the shift field was within 0.2 cm of the truth (median) and 0.5 cm at
+worst, also where half of the reference had been replaced by other texture (those tiles
+were rejected), and the two full mosaics then agreed to 0.5 cm (median). On the 27 Nov
+Pervalka survey, nine GCPs were within 1.3 cm of their surveyed positions before the fit
+and 1.0 cm after, and one was left out as 6 cm off; with the stretch taken out, ODM's own
+orthophoto agreed with the mosaic to 1 cm (median), against 3 cm as delivered.
 
 ## Quick preview in QGIS: worldfiles
 

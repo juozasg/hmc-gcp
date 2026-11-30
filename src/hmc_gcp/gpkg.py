@@ -230,3 +230,73 @@ def write_points(path: Path, srs: SRS, layers: dict[str, tuple[list[tuple[str, s
         con.commit()
     finally:
         con.close()
+
+
+# ---------------------------------------------------------------- polygons (masks)
+
+def _wkb_polygons(wkb: bytes, pos: int = 0):
+    """Parse a WKB Polygon / MultiPolygon at pos -> (list of polygons, new pos); a polygon
+    is a list of rings (first = outer), a ring an (n, 2) list of x, y."""
+    bo = "<" if wkb[pos] == 1 else ">"
+    gtype = struct.unpack(bo + "I", wkb[pos + 1:pos + 5])[0]
+    dims = 2 + int(bool(gtype & 0x80000000)) + int(bool(gtype & 0x40000000))
+    gtype &= 0x0FFFFFFF
+    if gtype >= 3000:
+        dims, gtype = 4, gtype - 3000
+    elif gtype >= 1000:
+        dims, gtype = 3, gtype % 1000
+    pos += 5
+    if gtype == 3:
+        nr = struct.unpack(bo + "I", wkb[pos:pos + 4])[0]
+        pos += 4
+        rings = []
+        for _ in range(nr):
+            n = struct.unpack(bo + "I", wkb[pos:pos + 4])[0]
+            pos += 4
+            vals = struct.unpack(bo + "d" * (n * dims), wkb[pos:pos + 8 * n * dims])
+            pos += 8 * n * dims
+            rings.append([(vals[i * dims], vals[i * dims + 1]) for i in range(n)])
+        return [rings], pos
+    if gtype == 6:
+        n = struct.unpack(bo + "I", wkb[pos:pos + 4])[0]
+        pos += 4
+        polys = []
+        for _ in range(n):
+            sub, pos = _wkb_polygons(wkb, pos)
+            polys += sub
+        return polys, pos
+    raise ValueError(f"geometry type {gtype} is not a polygon")
+
+
+def read_polygons(path: Path, layer: str | None = None):
+    """Polygons of a layer (the only polygon layer if none is named) and its SRS."""
+    with _open_copy(path) as con:
+        rows = con.execute(
+            "SELECT c.table_name, g.column_name, g.srs_id, g.geometry_type_name "
+            "FROM gpkg_contents c JOIN gpkg_geometry_columns g ON g.table_name = c.table_name "
+            "WHERE c.data_type='features'").fetchall()
+        if layer:
+            rows = [r for r in rows if r[0] == layer]
+            if not rows:
+                raise ValueError(f"layer '{layer}' not found in {path}")
+        else:
+            rows = [r for r in rows if "POLYGON" in str(r[3]).upper()] or rows
+            if len(rows) != 1:
+                raise ValueError(f"{path}: name the polygon layer (layers: "
+                                 f"{', '.join(r[0] for r in rows)})")
+        table, col, srs_id, _ = rows[0]
+        srow = con.execute(
+            "SELECT srs_name, organization, organization_coordsys_id, definition "
+            "FROM gpkg_spatial_ref_sys WHERE srs_id=?", (srs_id,)).fetchone()
+        srs = SRS(srs_id, srow[0], srow[1], int(srow[2]), srow[3])
+        blobs = [r[0] for r in con.execute(f"SELECT {_q(col)} FROM {_q(table)}")]
+    polys = []
+    for blob in blobs:
+        if blob is None or blob[:2] != b"GP":
+            continue
+        flags = blob[3]
+        env_len = {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}[(flags >> 1) & 0b111]
+        if (flags >> 4) & 1:
+            continue
+        polys += _wkb_polygons(blob[8 + env_len:])[0]
+    return polys, srs

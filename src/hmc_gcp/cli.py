@@ -1,4 +1,4 @@
-"""Command line: hmc-gcp tag ... / hmc-gcp view ..."""
+"""Command line: hmc-gcp <tool> ...; hmc-gcp help lists the tools."""
 
 from __future__ import annotations
 
@@ -205,8 +205,10 @@ def _add_session_args(t):
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="hmc-gcp",
-        description="Tag ground control points in drone photos for ODM, and review the tags.")
-    sub = p.add_subparsers(dest="cmd", required=True)
+        description="Ground control tagging for ODM, mosaics from the original photos, and "
+                    "tools to bring surveys onto one grid. 'hmc-gcp help' lists the tools; "
+                    "'hmc-gcp help <tool>' explains one.")
+    sub = p.add_subparsers(dest="cmd")
 
     t = sub.add_parser("tag", help="find and confirm GCP targets in the photos")
     _add_session_args(t)
@@ -237,7 +239,8 @@ def main(argv=None):
                    help="photos to mosaic (default: <ODM folder>/images). File names must match; "
                         "e.g. TIFFs developed from RAW with the same names")
     o.add_argument("--res", type=float, metavar="M",
-                   help="pixel size in metres (default: the photos' ground pixel size, ~0.01)")
+                   help="pixel size in metres (default: the photos' ground pixel size, ~0.01; "
+                        "on a master grid: the grid's pixel size)")
     o.add_argument("--margin", type=int, default=40,
                    help="photo border in pixels never used (default 40)")
     o.add_argument("--interp", choices=["nearest", "bilinear"], default="nearest",
@@ -245,6 +248,13 @@ def main(argv=None):
     o.add_argument("--feather", type=float, default=0.0, metavar="M",
                    help="soften seams: mix the two photos within this distance of a seam "
                         "(e.g. 0.15; default 0 = hard seams, every pixel from one photo)")
+    o.add_argument("--grid", type=Path, metavar="FILE",
+                   help="master grid file to mosaic onto (made by 'grid'). Not needed after "
+                        "'coreg': the survey's master grid and shift field are then used "
+                        "automatically")
+    o.add_argument("--own-grid", action="store_true",
+                   help="ignore the co-registration (shift.json): mosaic on the survey's own "
+                        "grid, without shift")
 
     g = sub.add_parser("orthogain",
                        help="balance photo brightness in an orthorect mosaic, optionally to a "
@@ -350,13 +360,137 @@ def main(argv=None):
                    help="direction the top of the photo points, degrees from north, for photos "
                         "without a heading or compass direction (default 0 = north)")
 
+    gr = sub.add_parser("grid", help="define the master grid of a location from one survey")
+    gr.add_argument("folder", type=Path,
+                    help="survey folder or ODM project folder whose DSM extent the grid covers")
+    gr.add_argument("-o", "--out", type=Path, metavar="FILE",
+                    help="grid file to write (default: <project>/grids/<location>.json, the "
+                         "location being the survey name without its date)")
+    gr.add_argument("--crs", default="EPSG:3346",
+                    help="coordinate system of the grid (default EPSG:3346, LKS94)")
+    gr.add_argument("--res", type=float, default=0.01, metavar="M",
+                    help="pixel size in metres (default 0.01)")
+    gr.add_argument("--pad", type=float, default=20.0, metavar="M",
+                    help="margin added around the DSM extent, for later surveys that reach "
+                         "further (default 20)")
+    gr.add_argument("--name", help="name of the grid (default: the location)")
+    gr.add_argument("--force", action="store_true",
+                    help="replace an existing grid file (mosaics on the old grid must then be "
+                         "built again)")
+
+    cg = sub.add_parser("coreg",
+                        help="work out a survey's shift field onto the master grid, from its "
+                             "GCPs or by matching texture to a survey already on the grid")
+    cg.add_argument("folder", type=Path, help="survey folder or ODM project folder")
+    cg.add_argument("--grid", type=Path, metavar="FILE",
+                    help="master grid file (default: <project>/grids/<location>.json)")
+    cg.add_argument("--to", type=Path, metavar="SURVEY",
+                    help="survey (or ODM folder) that is already co-registered, to match "
+                         "texture against")
+    cg.add_argument("--method", choices=["auto", "gcp", "texture", "both", "none"], default="auto",
+                    help="where the control comes from: gcp (this survey's tagged GCPs), "
+                         "texture (tiles matched to --to), both, or none (no shift; the survey "
+                         "is taken as it is). Default auto: texture with --to, otherwise gcp")
+    cg.add_argument("--mask", type=Path, metavar="GPKG",
+                    help="texture: use only tiles whose centre is inside the polygons of this "
+                         "GeoPackage (the static zones). Default: all tiles, with changed "
+                         "ground rejected automatically")
+    cg.add_argument("--mask-layer", metavar="NAME",
+                    help="polygon layer in --mask (default: the first polygon layer)")
+    cg.add_argument("--model", choices=["auto", "shift", "similarity", "affine", "smooth"],
+                    default="auto",
+                    help="shape of the shift field: shift (one offset), similarity (offset, "
+                         "rotation, scale), affine (also shear), smooth (affine plus a smooth "
+                         "local correction that fades away from the control points). Default "
+                         "auto: smooth with 12 or more texture tiles, similarity with 5 or more "
+                         "points, else shift")
+    cg.add_argument("--match-res", type=float, default=0.02, metavar="M",
+                    help="pixel size of the quick mosaic used for checking and matching "
+                         "(default 0.02). With --to, the reference survey's value is used")
+    cg.add_argument("--tile", type=float, default=5.0, metavar="M",
+                    help="texture: tile size in metres (default 5). Smaller follows local "
+                         "distortion more closely but matches less reliably")
+    cg.add_argument("--search", type=float, default=1.5, metavar="M",
+                    help="texture: largest offset looked for, in metres (default 1.5)")
+    cg.add_argument("--min-score", type=float, default=0.3,
+                    help="texture: lowest correlation (0-1) for a tile to count (default 0.3)")
+    cg.add_argument("--ratio", type=float, default=1.3,
+                    help="texture: the best match must score this many times the second best "
+                         "place (default 1.3)")
+    cg.add_argument("--images", type=Path,
+                    help="photos to use (default: <ODM folder>/images)")
+
+    hp = sub.add_parser("help", help="list the tools, or explain one with all its parameters")
+    hp.add_argument("tool", nargs="?", help="tool to explain (default: list all tools)")
+
     a = p.parse_args(argv)
+    if a.cmd in (None, "help"):
+        from . import helptext
+        name = getattr(a, "tool", None)
+        if not name:
+            print(helptext.overview())
+        elif name not in sub.choices:
+            p.error(f"no tool called '{name}'. Tools: {', '.join(sub.choices)}")
+        else:
+            print(helptext.tool(name, sub.choices[name].format_help()))
+        return
+    if a.cmd == "grid":
+        from . import mastergrid
+        odm = _odm_folder(p, a.folder)
+        survey = odm.parent if odm.name == "odm" else odm
+        out = a.out or mastergrid.default_path(survey)
+        if out.exists() and not a.force:
+            p.error(f"{out} already exists; surveys may already be on that grid. Use --force to "
+                    "replace it, or -o for another file")
+        try:
+            m = mastergrid.from_dsm(odm / "odm_dem" / "dsm.tif", a.crs, a.res, a.pad,
+                                    a.name or mastergrid.location(survey.resolve().name),
+                                    survey.resolve().name)
+        except (ValueError, FileNotFoundError) as e:
+            p.error(str(e))
+        m.save(out)
+        print(f"Master grid '{m.name}': EPSG:{m.epsg}, pixel {m.res * 100:g} cm, "
+              f"{m.width} x {m.height} px ({m.width * m.res:.0f} x {m.height * m.res:.0f} m), "
+              f"west edge {m.x0:.2f}, north edge {m.y0:.2f}")
+        print(f"Saved to {out}\nNext: hmc-gcp coreg <survey>, for each survey of this location.")
+        return
+    if a.cmd == "coreg":
+        from . import coreg, mastergrid
+        odm = _odm_folder(p, a.folder)
+        survey = odm.parent if odm.name == "odm" else odm
+        gfile = a.grid or mastergrid.default_path(survey)
+        if not gfile.exists():
+            p.error(f"master grid {gfile} not found; make it first with: hmc-gcp grid <survey>")
+        to = None
+        if a.to:
+            to = _odm_folder(p, a.to) / "orthorect"
+        try:
+            coreg.run(odm, odm / "orthorect", mastergrid.MasterGrid.load(gfile), a.method, to,
+                      a.mask, a.mask_layer, a.match_res, a.tile, a.search, a.min_score, a.ratio,
+                      a.model, a.images)
+        except (ValueError, FileNotFoundError, RuntimeError) as e:
+            p.error(str(e))
+        print("Next: hmc-gcp orthorect <survey> builds the full mosaic on the master grid.")
+        return
     if a.cmd == "orthorect":
         odm = _odm_folder(p, a.folder)
         from . import orthorect
+        out = a.out or odm / "orthorect"
+        master = shift = None
         try:
-            orthorect.run(odm, a.out or odm / "orthorect", a.images, a.res, a.margin, a.interp,
-                          feather=a.feather)
+            if a.grid:
+                from .mastergrid import MasterGrid
+                master = MasterGrid.load(a.grid)
+            if not a.own_grid:
+                from .coreg import load_registered
+                reg = load_registered(odm / "orthorect")
+                if reg and (master is None or reg[0].same_as(master)):
+                    master, shift = reg
+                elif reg:
+                    p.error(f"this survey was co-registered on master grid '{reg[0].name}', not "
+                            f"the grid in {a.grid}; run coreg again with that grid")
+            orthorect.run(odm, out, a.images, a.res, a.margin, a.interp,
+                          feather=a.feather, master=master, shift=shift)
         except (ValueError, FileNotFoundError, RuntimeError) as e:
             p.error(str(e))
         return

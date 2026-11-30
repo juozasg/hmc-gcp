@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from pyproj import CRS, Transformer
+from pyproj import CRS, Proj, Transformer
 
 WGS84_A = 6378137.0
 WGS84_E2 = 6.69437999014e-3
@@ -113,7 +113,17 @@ class Reconstruction:
         # A georeferenced ODM run exports reconstruction.json to its UTM zone minus the
         # offset in odm_georeferencing/coords.txt (the topocentric original is kept as
         # reconstruction.topocentric.json). Use that frame directly when present.
+        # Call that frame the ODM frame: the DSM, orthophoto and point cloud are in it too.
+        #
+        # The ODM frame is not exactly UTM. OpenSfM makes the export with one linear map A
+        # (rotation by the grid convergence, horizontal scale k = the UTM scale factor at
+        # the reference point, about 0.9996) and stores each camera as the rotation R A^-1
+        # and the translation -R A^-1 C'. A rotation cannot hold a scale, so the cameras
+        # that come back, and everything ODM builds from them, have horizontal distances
+        # from the offset point divided by k: about 0.04% (4 cm per 100 m) too long.
+        # to_odm / from_odm convert between true UTM and the ODM frame.
         self.offset = self.proj_crs = None
+        self.scale = 1.0
         coords = odm_dir / "odm_georeferencing" / "coords.txt"
         if (odm_dir / "opensfm" / "reconstruction.topocentric.json").exists() and coords.exists():
             lines = coords.read_text().split("\n")
@@ -123,6 +133,8 @@ class Reconstruction:
                 self.proj_crs = CRS.from_epsg((32600 if hemi == "N" else 32700) + zone)
                 ox, oy = (float(v) for v in lines[1].split()[:2])
                 self.offset = np.array([ox, oy, 0.0])
+                self.scale = float(Proj(self.proj_crs).get_factors(
+                    self.ref[1], self.ref[0]).meridional_scale)
         cams = {k: Camera.from_json(v) for k, v in rec["cameras"].items()}
         self.shots: dict[str, Shot] = {}
         for name, s in rec["shots"].items():
@@ -193,6 +205,33 @@ class Reconstruction:
                 X, Y = self._to_proj.transform(X, Y)
             return np.stack([X - self.offset[0], Y - self.offset[1], np.asarray(Z, float)], -1)
         return self._design(X, Y, Z) @ self._coef
+
+    def to_odm(self, X, Y):
+        """True coordinates (in the CRS given to fit_map) -> the ODM frame, where the DSM
+        and the cameras are. Identity unless the run was georeferenced."""
+        if self.offset is None or self.scale == 1.0:
+            return X, Y
+        X, Y = np.asarray(X, float), np.asarray(Y, float)
+        if self._to_proj is not None:
+            X, Y = self._to_proj.transform(X, Y)
+        X = self.offset[0] + (X - self.offset[0]) / self.scale
+        Y = self.offset[1] + (Y - self.offset[1]) / self.scale
+        if self._from_proj is not None:
+            X, Y = self._from_proj.transform(X, Y)
+        return X, Y
+
+    def from_odm(self, X, Y):
+        """The ODM frame -> true coordinates (inverse of to_odm)."""
+        if self.offset is None or self.scale == 1.0:
+            return X, Y
+        X, Y = np.asarray(X, float), np.asarray(Y, float)
+        if self._to_proj is not None:
+            X, Y = self._to_proj.transform(X, Y)
+        X = self.offset[0] + (X - self.offset[0]) * self.scale
+        Y = self.offset[1] + (Y - self.offset[1]) * self.scale
+        if self._from_proj is not None:
+            X, Y = self._from_proj.transform(X, Y)
+        return X, Y
 
     def _topo_to_map(self, p, to_map):
         # ENU -> ECEF -> geodetic -> map

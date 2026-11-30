@@ -21,22 +21,26 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from pyproj import CRS
+from pyproj import CRS, Transformer
 
 from . import geotiff
 from .imgio import ImageCache
 from .odmrecon import Reconstruction
 
 PAIR_SAMPLES = 500  # overlap samples kept per photo pair and tile
+QUIET = False       # set by coreg for its quick mosaics
 
 
 def _log(msg):
-    print(msg, flush=True)
+    if not QUIET:
+        print(msg, flush=True)
 
 
 def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | None = None,
         margin: int = 40, interp: str = "nearest", tile: int = 1024,
-        feather: float = 0.0) -> dict:
+        feather: float = 0.0, master=None, shift=None) -> dict:
+    """master: a mastergrid.MasterGrid to mosaic onto (its CRS, origin and extent) instead
+    of the DSM's own grid; shift: a mastergrid.ShiftField of this survey onto the master."""
     odm_dir, out_dir = Path(odm_dir), Path(out_dir)
     images = Path(images) if images else odm_dir / "images"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -67,18 +71,27 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
     err = rec.fit_map(crs, dgrid.bounds, (zmin - 5, zmax + 60))
     z_ground = float(np.median(zvals))
     gsd = np.median([(s.centre_map[2] - z_ground) / s.camera.focal_px for s in shots])
-    res = res or round(float(gsd), 3)
+    res = res or (master.res if master else round(float(gsd), 3))
     _log(f"{len(shots)} photos, DSM {dgrid.width}x{dgrid.height} at {dgrid.res:.3f} m, "
          f"photo GSD {gsd * 100:.2f} cm, output {res * 100:.2f} cm/px "
          f"(transform fit {err * 1000:.2f} mm)")
 
-    # output grid: DSM extent, snapped to res
-    xmin, ymin, xmax, ymax = dgrid.bounds
-    x0 = math.floor(xmin / res) * res
-    y0 = math.ceil(ymax / res) * res
-    W = int(math.ceil((xmax - x0) / res))
-    H = int(math.ceil((y0 - ymin) / res))
-    grid = geotiff.Grid(x0, y0, res, W, H, dgrid.epsg)
+    to_dsm = None
+    if master is not None:
+        grid = master.grid(res)
+        W, H = grid.width, grid.height
+        if master.epsg != dgrid.epsg:
+            to_dsm = Transformer.from_crs(CRS.from_epsg(master.epsg), crs, always_xy=True)
+        _log(f"Master grid '{master.name}' (EPSG:{master.epsg})"
+             + (", with this survey's shift field" if shift is not None else ", no shift field"))
+    else:
+        # output grid: DSM extent, snapped to res
+        xmin, ymin, xmax, ymax = dgrid.bounds
+        x0 = math.floor(xmin / res) * res
+        y0 = math.ceil(ymax / res) * res
+        W = int(math.ceil((xmax - x0) / res))
+        H = int(math.ceil((y0 - ymin) / res))
+        grid = geotiff.Grid(x0, y0, res, W, H, dgrid.epsg)
     _log(f"Mosaic {W} x {H} px ({W * res:.0f} x {H * res:.0f} m)")
 
     tmp_files = []
@@ -117,6 +130,25 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
         th, tw = min(tile, H - r0), min(tile, W - c0)
         cols, rows = np.meshgrid(np.arange(c0, c0 + tw), np.arange(r0, r0 + th))
         X, Y = grid.xy(cols, rows)
+        if shift is not None:
+            sde, sdn = shift.sample(X, Y)
+            X, Y = X + sde, Y + sdn
+        if to_dsm is not None:
+            # master CRS -> DSM CRS; over one tile the two map projections differ by an
+            # affine map to well under a millimetre, so fit it on the tile's corners
+            cx = np.array([grid.x0 + c0 * res, grid.x0 + (c0 + tw) * res])
+            cy = np.array([grid.y0 - r0 * res, grid.y0 - (r0 + th) * res])
+            gx, gy = np.meshgrid(cx, cy)
+            ux, uy = to_dsm.transform(gx.ravel(), gy.ravel())
+            A = np.c_[np.ones(4), gx.ravel() - cx[0], gy.ravel() - cy[0]]
+            kx, *_ = np.linalg.lstsq(A, np.asarray(ux), rcond=None)
+            ky, *_ = np.linalg.lstsq(A, np.asarray(uy), rcond=None)
+            dx_, dy_ = X - cx[0], Y - cy[0]
+            X, Y = kx[0] + kx[1] * dx_ + kx[2] * dy_, ky[0] + ky[1] * dx_ + ky[2] * dy_
+        if master is not None:
+            # the master grid is in true coordinates; ODM's DSM and cameras are in ODM's
+            # own slightly stretched frame (see odmrecon)
+            X, Y = rec.to_odm(X, Y)
         tx, ty = X.mean(), Y.mean()
         half = math.hypot(tw, th) * res / 2
         cand = np.nonzero(np.hypot(cams[:, 0] - tx, cams[:, 1] - ty) < radius + half)[0]

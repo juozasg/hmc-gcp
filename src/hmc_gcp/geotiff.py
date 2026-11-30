@@ -319,3 +319,16 @@ def alloc(shape, dtype, tmp_dir: Path, name: str):
         return np.zeros(shape, dtype), None
     path = Path(tmp_dir) / f".{name}.tmp.npy"
     return np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=tuple(shape)), path
+
+
+def write_float_bands(path: Path, arr: np.ndarray, grid: Grid, names: list[str] | None = None):
+    """Write an H x W x bands float32 raster (data bands, not colours) as a GeoTIFF."""
+    arr = np.ascontiguousarray(arr, np.float32)
+    tags = _geotags(grid)
+    if names:
+        items = "".join(f'<Item name="DESCRIPTION" sample="{i}" role="description">{n}</Item>'
+                        for i, n in enumerate(names))
+        tags.append((42112, "s", 0, f"<GDALMetadata>{items}</GDALMetadata>", True))
+    tifffile.imwrite(str(path), arr, tile=(256, 256), compression="zlib", photometric="minisblack",
+                     planarconfig="contig", extrasamples=["unspecified"] * (arr.shape[2] - 1),
+                     extratags=tags, metadata=None)
