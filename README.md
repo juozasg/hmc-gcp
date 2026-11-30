@@ -121,6 +121,9 @@ The folder can be a survey folder (uses `<survey>/odm`) or an ODM project folder
 `-o` output folder (default `<odm>/orthorect`), `--images` photo folder (default
 `<odm>/images`), `--res` cell size in metres (default: the photos' median GSD),
 `--margin` pixels ignored at photo edges (40), `--interp nearest|bilinear` (nearest).
+`--feather M` softens the seams: within M metres of a seam (e.g. `0.15`) the pixel is a mix
+of the two photos that meet there, 50/50 on the seam and fading to one photo at M. All
+other pixels are still one photo's own values. The default 0 keeps hard seams.
 The DSM must exist, so run ODM with `--dsm`.
 
 Outputs, in the same CRS as the ODM products (UTM 34N):
@@ -131,6 +134,7 @@ Outputs, in the same CRS as the ODM products (UTM 34N):
 | `source.tif` | Photo index per cell (1-based, 0 = none); load in QGIS to see seamlines |
 | `sources.csv` | Photo index, file name and camera position |
 | `overlaps.csv` | Median brightness log-ratio of each overlapping photo pair, used by orthogain |
+| `source2.tif`, `weight2.tif` | With `--feather` only: the second photo mixed into a cell and its weight (x 255, at most 127); orthogain uses them to gain mixed pixels correctly |
 
 `orthogain` fixes per-photo brightness differences (exposure, sun, haze). It solves one
 gain per photo and channel so that overlapping photos agree, with the mean gain fixed at 1,

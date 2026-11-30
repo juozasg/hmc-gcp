@@ -242,6 +242,9 @@ def main(argv=None):
                    help="photo border in pixels never used (default 40)")
     o.add_argument("--interp", choices=["nearest", "bilinear"], default="nearest",
                    help="resampling (default nearest: keeps the original pixel values)")
+    o.add_argument("--feather", type=float, default=0.0, metavar="M",
+                   help="soften seams: mix the two photos within this distance of a seam "
+                        "(e.g. 0.15; default 0 = hard seams, every pixel from one photo)")
 
     g = sub.add_parser("orthogain",
                        help="balance photo brightness in an orthorect mosaic, optionally to a "
@@ -352,7 +355,8 @@ def main(argv=None):
         odm = _odm_folder(p, a.folder)
         from . import orthorect
         try:
-            orthorect.run(odm, a.out or odm / "orthorect", a.images, a.res, a.margin, a.interp)
+            orthorect.run(odm, a.out or odm / "orthorect", a.images, a.res, a.margin, a.interp,
+                          feather=a.feather)
         except (ValueError, FileNotFoundError, RuntimeError) as e:
             p.error(str(e))
         return

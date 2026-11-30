@@ -190,7 +190,7 @@ class TileReader:
     def read_window(self, c0: int, r0: int, w: int, h: int) -> np.ndarray:
         """Pixels [r0:r0+h, c0:c0+w] (clipped to the image; outside stays 0)."""
         g = self.grid
-        out = np.zeros((h, w, self.bands), np.uint8)
+        out = np.zeros((h, w, self.bands), self.page.dtype)
         for tr in range(max(0, r0) // self.th, min(g.height - 1, r0 + h - 1) // self.th + 1):
             for tc in range(max(0, c0) // self.tw, min(g.width - 1, c0 + w - 1) // self.tw + 1):
                 t = self.tile(tr, tc)
@@ -304,3 +304,18 @@ class HalfCollector:
                              interpolation=cv2.INTER_NEAREST if nearest else cv2.INTER_AREA)
             out.append(cur)
         return out
+
+
+def alloc(shape, dtype, tmp_dir: Path, name: str):
+    """Zero-filled array; on disk (memory-mapped, in tmp_dir) when it would not fit
+    comfortably in free memory. Returns (array, path or None); delete the file when done."""
+    need = int(np.prod(shape)) * np.dtype(dtype).itemsize
+    try:
+        import os
+        free = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):
+        free = None
+    if free is None or need < 0.15 * free:
+        return np.zeros(shape, dtype), None
+    path = Path(tmp_dir) / f".{name}.tmp.npy"
+    return np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=tuple(shape)), path

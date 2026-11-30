@@ -42,13 +42,21 @@ def solve_gains(n: int, pairs: list[tuple[int, int, int, np.ndarray]]):
     return g - g.mean(axis=0)
 
 
-def _apply(mosaic, source, gains_rgb):
-    """mosaic H x W x 4 (RGBA), source H x W (1-based photo index), gains n x 3 (linear)."""
+def _apply(mosaic, source, gains_rgb, source2=None, weight2=None, inplace=False):
+    """mosaic H x W x 4 (RGBA), source H x W (1-based photo index), gains n x 3 (linear).
+    In feathered pixels (weight2 > 0) the pixel is a mix (1-w) p1 + w p2 of two photos; with
+    g1 p1 = g2 p2 after balancing, the right gain is 1 / ((1-w)/g1 + w/g2)."""
     lut = np.vstack([np.ones((1, 3)), gains_rgb]).astype(np.float32)
-    out = mosaic.copy()
+    out = mosaic if inplace else mosaic.copy()
     for r0 in range(0, mosaic.shape[0], 1024):
         sl = slice(r0, r0 + 1024)
         g = lut[source[sl]]
+        if weight2 is not None:
+            w = weight2[sl]
+            mix = w > 0
+            if mix.any():
+                wv = (w[mix].astype(np.float32) / 255.0)[:, None]
+                g[mix] = 1.0 / ((1 - wv) / g[mix] + wv / lut[source2[sl][mix]])
         rgb = mosaic[sl, :, :3].astype(np.float32) * g
         out[sl, :, :3] = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
     return out
@@ -85,12 +93,32 @@ def _reference_gain(mosaic, grid, ref_path: Path, stride: int = 8):
     return k, int(good.sum()), spread
 
 
+def _write_gained(ortho_dir: Path, out: Path, gains, feathered: bool):
+    """Apply the gains tile by tile (little memory) and write with overviews."""
+    rd = geotiff.TileReader(ortho_dir / "mosaic.tif")
+    rs = geotiff.TileReader(ortho_dir / "source.tif")
+    r2 = geotiff.TileReader(ortho_dir / "source2.tif") if feathered else None
+    rw = geotiff.TileReader(ortho_dir / "weight2.tif") if feathered else None
+    if (rs.grid.width, rs.grid.height, rs.tw) != (rd.grid.width, rd.grid.height, rd.tw):
+        raise ValueError("mosaic.tif and source.tif differ in size")
+
+    def fn(t, r0, c0):
+        tr, tc = r0 // rd.th, c0 // rd.tw
+        src = rs.tile(tr, tc)[..., 0]
+        return _apply(t, src, gains, r2.tile(tr, tc)[..., 0] if feathered else None,
+                      rw.tile(tr, tc)[..., 0] if feathered else None)
+
+    geotiff.write_mapped(rd, out, fn)
+    for r in (rd, rs, r2, rw):
+        if r is not None:
+            r.close()
+
+
 def run(ortho_dir: Path, reference: Path | None = None, out: Path | None = None) -> dict:
     ortho_dir = Path(ortho_dir)
-    mosaic, grid, _ = geotiff.read(ortho_dir / "mosaic.tif")
-    source, sgrid, _ = geotiff.read(ortho_dir / "source.tif")
-    if source.shape != mosaic.shape[:2]:
-        raise ValueError("mosaic.tif and source.tif differ in size")
+    feathered = (ortho_dir / "weight2.tif").exists() and (ortho_dir / "source2.tif").exists()
+    if feathered:
+        _log("Feathered mosaic: mixed pixels get the gains of both their photos")
     with open(ortho_dir / "sources.csv", newline="", encoding="utf-8") as fh:
         photos = [row["photo"] for row in csv.DictReader(fh)]
     n = len(photos)
@@ -117,8 +145,13 @@ def run(ortho_dir: Path, reference: Path | None = None, out: Path | None = None)
 
     ref_info = None
     if reference:
-        balanced = _apply(mosaic, source, np.exp(g))
+        mosaic, grid, _ = geotiff.read(ortho_dir / "mosaic.tif")
+        source = geotiff.read(ortho_dir / "source.tif")[0]
+        source2 = geotiff.read(ortho_dir / "source2.tif")[0] if feathered else None
+        weight2 = geotiff.read(ortho_dir / "weight2.tif")[0] if feathered else None
+        balanced = _apply(mosaic, source, np.exp(g), source2, weight2, inplace=True)
         k, cnt, spread = _reference_gain(balanced, grid, Path(reference))
+        del balanced, mosaic, source, source2, weight2
         g = g + k
         ref_info = {"gain": np.exp(k), "samples": cnt, "spread": np.expm1(spread)}
         _log(f"Reference {reference}: overall gain R/G/B "
@@ -128,9 +161,8 @@ def run(ortho_dir: Path, reference: Path | None = None, out: Path | None = None)
              + " (includes real changes between the surveys)")
 
     gains = np.exp(g)
-    result = _apply(mosaic, source, gains)
     out = Path(out) if out else ortho_dir / "mosaic_gain.tif"
-    geotiff.write(out, result, grid, alpha=True)
+    _write_gained(ortho_dir, out, gains, feathered)
     with open(out.with_name(out.stem + "_gains.csv"), "w", newline="", encoding="utf-8") as fh:
         wr = csv.writer(fh)
         wr.writerow(["index", "photo", "gain_r", "gain_g", "gain_b"])

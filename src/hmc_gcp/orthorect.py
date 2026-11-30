@@ -1,9 +1,14 @@
-"""Most-nadir mosaic of the original photos on ODM's DSM, without blending.
+"""Most-nadir mosaic of the original photos on ODM's DSM, without blending by default.
 
 For every output pixel (ground cell): take its height from the DSM, project it into every
 photo that sees it, and copy the colour from the photo whose camera is horizontally closest
 (the most-nadir view). Pixel values are only resampled, never adjusted. Also records which
 photo each pixel came from, and brightness ratios between overlapping photos for orthogain.
+
+With feather > 0, seams are softened: within `feather` metres of a seam the pixel is a mix
+of the two photos that meet there (50/50 on the seam, 100/0 at the feather distance).
+Everything farther from a seam is still one photo's unmixed pixels. The second photo and
+its weight are recorded (source2.tif, weight2.tif) so orthogain can apply the right gains.
 """
 
 from __future__ import annotations
@@ -22,7 +27,7 @@ from . import geotiff
 from .imgio import ImageCache
 from .odmrecon import Reconstruction
 
-PAIR_SAMPLES = 4000  # overlap samples kept per photo pair and tile
+PAIR_SAMPLES = 500  # overlap samples kept per photo pair and tile
 
 
 def _log(msg):
@@ -30,7 +35,8 @@ def _log(msg):
 
 
 def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | None = None,
-        margin: int = 40, interp: str = "nearest", tile: int = 1024) -> dict:
+        margin: int = 40, interp: str = "nearest", tile: int = 1024,
+        feather: float = 0.0) -> dict:
     odm_dir, out_dir = Path(odm_dir), Path(out_dir)
     images = Path(images) if images else odm_dir / "images"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -75,8 +81,24 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
     grid = geotiff.Grid(x0, y0, res, W, H, dgrid.epsg)
     _log(f"Mosaic {W} x {H} px ({W * res:.0f} x {H * res:.0f} m)")
 
-    mosaic = np.zeros((H, W, 4), np.uint8)
-    source = np.zeros((H, W), np.uint16)
+    tmp_files = []
+
+    def alloc(shape, dtype, name):
+        arr, path = geotiff.alloc(shape, dtype, out_dir, name)
+        if path is not None:
+            tmp_files.append(path)
+        return arr
+
+    mosaic = alloc((H, W, 4), np.uint8, "mosaic")
+    source = alloc((H, W), np.uint16, "source")
+    if tmp_files:
+        _log("Low free memory: working arrays are kept on disk (slower)")
+    if feather > 0:
+        source2 = alloc((H, W), np.uint16, "source2")
+        weight2 = alloc((H, W), np.uint8, "weight2")   # second photo's weight x 255 (0-127)
+        _log(f"Feathering seams over {feather * 100:.0f} cm on each side")
+    n_mixed = n_filled = 0
+    used_set: set = set()
     cache = ImageCache(32)
 
     # rough ground footprint radius of each photo, for picking candidates per tile
@@ -111,6 +133,7 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
         best = np.full(th * tw, np.inf)
         choice = np.full(th * tw, -1, np.int32)
         maps = {}
+        dist2 = {}
         for k in cand:
             s = shots[k]
             u, v, depth = s.project(P)
@@ -121,6 +144,8 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
                 continue
             d2 = (X.ravel() - s.centre_map[0]) ** 2 + (Y.ravel() - s.centre_map[1]) ** 2
             d2 = np.where(ok, d2, np.inf)
+            if feather > 0:
+                dist2[k] = d2.astype(np.float32)
             better = d2 < best
             best[better] = d2[better]
             choice[better] = k
@@ -157,11 +182,46 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
                 if len(lr) > PAIR_SAMPLES:
                     lr = lr[rng.choice(len(lr), PAIR_SAMPLES, replace=False)]
                 pair_logs[(a, b)].append(lr)
+        if feather > 0:
+            # second photo = the one whose seam with the chosen photo is nearest; the seam
+            # between cameras b and i is their bisector, at (d_i^2 - d_b^2) / (2 |c_i - c_b|)
+            sdist = np.full(th * tw, np.inf, np.float32)
+            second = np.full(th * tw, -1, np.int32)
+            flat = choice.ravel()
+            for b in np.unique(flat[flat >= 0]):
+                idx = np.nonzero(flat == b)[0]
+                db = dist2[b][idx]
+                for i, d2i in dist2.items():
+                    if i == b:
+                        continue
+                    base = math.hypot(cams[i, 0] - cams[b, 0], cams[i, 1] - cams[b, 1])
+                    if base < 0.05:
+                        continue
+                    sd = (d2i[idx] - db) / (2 * base)
+                    closer = sd < sdist[idx]
+                    sdist[idx[closer]] = sd[closer]
+                    second[idx[closer]] = i
+            w2 = np.clip(0.5 * (1 - sdist / feather), 0, 0.5)
+            w2[second < 0] = 0
+            w2 = w2.reshape(th, tw)
+            second = second.reshape(th, tw)
+            mix = w2 > 0
+            if mix.any():
+                acc = out.astype(np.float32) * (1 - w2[..., None])
+                for k in np.unique(second[mix]):
+                    m = mix & (second == k)
+                    acc[m] += samples[k][0][m].astype(np.float32) * w2[m][:, None]
+                out[mix] = np.clip(np.rint(acc[mix]), 0, 255).astype(np.uint8)
+                source2[r0:r0 + th, c0:c0 + tw][mix] = (second[mix] + 1).astype(np.uint16)
+                weight2[r0:r0 + th, c0:c0 + tw][mix] = np.rint(w2[mix] * 255).astype(np.uint8)
+                n_mixed += int(mix.sum())
         sel = choice >= 0
         tile_mosaic = mosaic[r0:r0 + th, c0:c0 + tw]
         tile_mosaic[..., :3][sel] = out[..., ::-1][sel]  # BGR -> RGB
         tile_mosaic[..., 3][sel] = 255
         source[r0:r0 + th, c0:c0 + tw][sel] = (choice[sel] + 1).astype(np.uint16)
+        n_filled += int(sel.sum())
+        used_set.update(np.unique(choice[sel]).tolist())
         n_done += 1
         if n_done % 20 == 0:
             _log(f"  {n_done}/{len(tiles)} tiles")
@@ -169,6 +229,12 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
     _log("Writing mosaic...")
     geotiff.write(out_dir / "mosaic.tif", mosaic, grid, alpha=True)
     geotiff.write(out_dir / "source.tif", source, grid, nodata=0)
+    for name in ("source2.tif", "weight2.tif"):  # never leave files of an earlier feathered run
+        (out_dir / name).unlink(missing_ok=True)
+    if feather > 0:
+        geotiff.write(out_dir / "source2.tif", source2, grid, nodata=0)
+        geotiff.write(out_dir / "weight2.tif", weight2, grid)
+        _log(f"Feathered (mixed) pixels: {n_mixed / max(n_filled, 1):.1%} of the mosaic")
     with open(out_dir / "sources.csv", "w", newline="", encoding="utf-8") as fh:
         wr = csv.writer(fh)
         wr.writerow(["index", "photo", "camera_x", "camera_y", "camera_z"])
@@ -182,7 +248,12 @@ def run(odm_dir: Path, out_dir: Path, images: Path | None = None, res: float | N
             lr = np.concatenate(parts)
             med = np.median(lr, axis=0)  # BGR order
             wr.writerow([a + 1, b + 1, len(lr), f"{med[2]:.5f}", f"{med[1]:.5f}", f"{med[0]:.5f}"])
-    used = np.unique(source[source > 0]).size
+    used = len(used_set)
+    del mosaic, source
+    if feather > 0:
+        del source2, weight2
+    for f in tmp_files:
+        f.unlink(missing_ok=True)
     _log(f"Done in {time.time() - t0:.0f} s: {used} photos used, {len(pair_logs)} overlapping "
          f"photo pairs measured. Outputs in {out_dir}")
     return {"photos": used, "pairs": len(pair_logs), "grid": grid}
