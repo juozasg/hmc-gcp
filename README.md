@@ -257,11 +257,14 @@ elsewhere by centimetres to decimetres.
     uv run hmc-gcp orthorect <each survey> --feather 0.15
     uv run hmc-gcp orthogain <each survey>
 
-`grid` defines the **master grid** of a location once: CRS (default LKS94, EPSG:3346),
+`grid` defines the **master grid** of a place once: CRS (default LKS94, EPSG:3346),
 pixel size (`--res`, default 0.01), origin and extent (one survey's DSM extent plus `--pad`
-metres, default 20). It is a small text file, by default `<project>/grids/<location>.json`,
-the location being the survey name without its date (`grids/L1-pervalka.json`). It holds no
-image. Make it from the survey that covers the largest area and do not change it later.
+metres, default 20). It is a small text file, by default `<project>/grids/<place>.json`.
+The place is the survey name without its date and its L-number, which only counts the
+surveys of a day: `2026-11-27-L1-pervalka` and `2026-11-28-L2-pervalka` both use
+`grids/pervalka.json`, and `coreg` reads it from there. A survey named `...-pervalka2` is a
+different place with its own grid, even if it is nearby. The file holds no image. Make it
+from the survey that covers the largest area and do not change it later.
 
 `coreg` works out one **shift field** per survey: for every place on the master grid, how
 far east and north the same ground lies in that survey's own ODM geometry. `orthorect` then
@@ -296,7 +299,7 @@ Outputs, in `<odm>/orthorect`:
 | `coreg/mosaic.tif` | Quick mosaic on the master grid (`--match-res`, 2 cm) with the shift applied; the reference for later `--to` |
 
 After `coreg`, `orthorect` uses the master grid and the shift field automatically
-(`--own-grid` turns that off), and all co-registered surveys of a location come out with
+(`--own-grid` turns that off), and all co-registered surveys of a place come out with
 the same size and georeferencing. A survey matched to an already corrected one lands on the
 same grid, so chains work, but errors add up along a chain: prefer matching to the first
 survey, or use `gcp`.

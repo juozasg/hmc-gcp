@@ -360,12 +360,13 @@ def main(argv=None):
                    help="direction the top of the photo points, degrees from north, for photos "
                         "without a heading or compass direction (default 0 = north)")
 
-    gr = sub.add_parser("grid", help="define the master grid of a location from one survey")
+    gr = sub.add_parser("grid", help="define the master grid of a place from one survey")
     gr.add_argument("folder", type=Path,
                     help="survey folder or ODM project folder whose DSM extent the grid covers")
     gr.add_argument("-o", "--out", type=Path, metavar="FILE",
-                    help="grid file to write (default: <project>/grids/<location>.json, the "
-                         "location being the survey name without its date)")
+                    help="grid file to write (default: <project>/grids/<place>.json, the place "
+                         "being the survey name without its date and L-number: "
+                         "2026-11-27-L1-pervalka -> grids/pervalka.json)")
     gr.add_argument("--crs", default="EPSG:3346",
                     help="coordinate system of the grid (default EPSG:3346, LKS94)")
     gr.add_argument("--res", type=float, default=0.01, metavar="M",
@@ -373,7 +374,7 @@ def main(argv=None):
     gr.add_argument("--pad", type=float, default=20.0, metavar="M",
                     help="margin added around the DSM extent, for later surveys that reach "
                          "further (default 20)")
-    gr.add_argument("--name", help="name of the grid (default: the location)")
+    gr.add_argument("--name", help="name of the grid (default: the place)")
     gr.add_argument("--force", action="store_true",
                     help="replace an existing grid file (mosaics on the old grid must then be "
                          "built again)")
@@ -383,7 +384,8 @@ def main(argv=None):
                              "GCPs or by matching texture to a survey already on the grid")
     cg.add_argument("folder", type=Path, help="survey folder or ODM project folder")
     cg.add_argument("--grid", type=Path, metavar="FILE",
-                    help="master grid file (default: <project>/grids/<location>.json)")
+                    help="master grid file (default: <project>/grids/<place>.json, the place "
+                         "taken from the survey name: 2026-11-27-L1-pervalka -> pervalka)")
     cg.add_argument("--to", type=Path, metavar="SURVEY",
                     help="survey (or ODM folder) that is already co-registered, to match "
                          "texture against")
@@ -452,7 +454,7 @@ def main(argv=None):
         print(f"Master grid '{m.name}': EPSG:{m.epsg}, pixel {m.res * 100:g} cm, "
               f"{m.width} x {m.height} px ({m.width * m.res:.0f} x {m.height * m.res:.0f} m), "
               f"west edge {m.x0:.2f}, north edge {m.y0:.2f}")
-        print(f"Saved to {out}\nNext: hmc-gcp coreg <survey>, for each survey of this location.")
+        print(f"Saved to {out}\nNext: hmc-gcp coreg <survey>, for each survey of this place.")
         return
     if a.cmd == "coreg":
         from . import coreg, mastergrid

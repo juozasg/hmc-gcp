@@ -1,6 +1,6 @@
-"""Master grid of a location, and per-survey shift fields onto it.
+"""Master grid of a place, and per-survey shift fields onto it.
 
-A master grid fixes the CRS, origin, pixel size and extent that every survey of a location
+A master grid fixes the CRS, origin, pixel size and extent that every survey of a place
 is mosaicked onto, so that the same pixel is the same ground on every day.
 
 A shift field belongs to one survey. For a point (X, Y) of the master grid it gives
@@ -58,12 +58,15 @@ class MasterGrid:
 
 
 def location(survey_name: str) -> str:
-    """'2026-11-27-L1-pervalka' -> 'L1-pervalka'."""
-    return re.sub(r"^\d{4}-?\d{2}-?\d{2}[-_ ]*", "", survey_name) or survey_name
+    """The place a survey is of: its name without the date and the survey-of-the-day
+    label. '2026-11-27-L1-pervalka' -> 'pervalka'; '2026-12-02-L2-pervalka2' -> 'pervalka2'."""
+    name = re.sub(r"^\d{4}-?\d{2}-?\d{2}[-_ ]*", "", survey_name)
+    name = re.sub(r"^L\d+[-_ ]+", "", name, flags=re.I)
+    return name or survey_name
 
 
 def default_path(survey_folder: Path) -> Path:
-    """<project>/grids/<location>.json for <project>/surveys/<survey>."""
+    """<project>/grids/<place>.json for <project>/surveys/<survey>."""
     survey_folder = Path(survey_folder).resolve()
     return survey_folder.parent.parent / "grids" / f"{location(survey_folder.name)}.json"
 

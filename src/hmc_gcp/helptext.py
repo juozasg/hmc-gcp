@@ -72,7 +72,7 @@ TOOLS = {
 
         If the survey has been co-registered (coreg wrote shift.json here), the mosaic is
         built on the master grid with the survey's shift applied, so that mosaics of all
-        co-registered surveys line up pixel for pixel. --own-grid turns this off.
+        co-registered surveys of a place line up pixel for pixel. --own-grid turns this off.
 
         On its own grid the mosaic lines up with ODM's orthophoto and DSM. Those are about
         0.04% too large (ODM leaves out the map projection's scale factor: 4 cm per 100 m
@@ -100,15 +100,20 @@ TOOLS = {
         carried over.
         """),
     "grid": (
-        "define the master grid of a location, once",
+        "define the master grid of a place, once",
         """
         To compare surveys pixel by pixel they must share one raster grid: the same
-        coordinate system, pixel size, origin and extent. grid defines it for a location
-        from the extent of one survey's DSM plus a margin, and saves it as a small text file
-        (default <project>/grids/<location>.json, for example grids/L1-pervalka.json).
+        coordinate system, pixel size, origin and extent. grid defines it for a place from
+        the extent of one survey's DSM plus a margin, and saves it as a small text file.
+
+        The file is named after the place: the survey name without its date and its
+        L-number (which only counts the surveys of a day). 2026-11-27-L1-pervalka and
+        2026-11-28-L2-pervalka both use <project>/grids/pervalka.json, and coreg finds it
+        there by itself. A survey named ...-pervalka2 is another place with its own grid,
+        even if it is nearby.
 
         The grid is in absolute coordinates (default LKS94, EPSG:3346). It holds no image
-        and no shift: it is only the lattice that every survey of the location is brought
+        and no shift: it is only the lattice that every survey of the place is brought
         onto with coreg. Make it once, from the survey that covers the largest area, and do
         not change it afterwards; a different grid means building every mosaic again.
         """),
